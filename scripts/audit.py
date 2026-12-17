@@ -77,6 +77,10 @@ T = {
         "luma": "brillo medio {c:.0f} frente a {o:.0f} del resto",
         "files_listed": "Lista completa en duplicates.csv / images.csv",
         "time": "Tiempo", "redundant": "Redundantes dentro de la misma clase",
+        "possible": "Posibles casi duplicados (revisar a ojo, no cuentan en la puntuación)",
+        "pairs": ("par", "pares"),
+        "csv": "Etiquetas del CSV",
+        "csv_fmt": "{images_without_label} imágenes sin etiqueta · {rows_without_image} filas sin imagen",
     },
     "en": {
         "title": "Dataset diagnosis", "root": "Folder", "images": "Images",
@@ -106,6 +110,10 @@ T = {
         "luma": "mean brightness {c:.0f} vs {o:.0f} for the rest",
         "files_listed": "Full list in duplicates.csv / images.csv",
         "time": "Time", "redundant": "Redundant within the same class",
+        "possible": "Possible near duplicates (check by eye, not counted in the score)",
+        "pairs": ("pair", "pairs"),
+        "csv": "CSV labels",
+        "csv_fmt": "{images_without_label} images without a label · {rows_without_image} rows without an image",
     },
 }
 
@@ -118,12 +126,6 @@ def _phash(a):
     c = _D @ a @ _D.T
     low = c[:8, :8].flatten()
     bits = low > np.median(low[1:])
-    return int("".join("1" if b else "0" for b in bits), 2)
-
-
-def _dhash(img):
-    a = np.asarray(img.resize((9, 8), Image.BILINEAR), dtype=np.int16)
-    bits = (a[:, 1:] > a[:, :-1]).flatten()
     return int("".join("1" if b else "0" for b in bits), 2)
 
 
@@ -160,7 +162,7 @@ def analyze(path):
             variants.append(_phash(rot))
             variants.append(_phash(np.fliplr(rot)))
         r["phash"] = variants  # [0] is the image as-is
-        r["dhash"] = _dhash(g)
+        r["thumb"] = np.asarray(g.resize((32, 32), Image.BILINEAR), dtype=np.uint8).tobytes()
     except Exception as e:  # unreadable, truncated, not an image...
         r["error"] = f"{type(e).__name__}: {e}".replace(path, os.path.basename(path))[:200]
     return r
@@ -213,6 +215,51 @@ def strip_common_prefix(lists):
     return ["/".join(x[i:]) or "(root)" for x in lists]
 
 
+FILE_COLS = ["file", "filename", "file_name", "filepath", "file_path", "path", "image",
+             "image_id", "image_name", "img", "imagen", "archivo", "id", "name", "fname"]
+LABEL_COLS = ["label", "labels", "class", "class_name", "category", "target", "diagnosis",
+              "species", "clase", "etiqueta", "categoria", "categoría"]
+SPLIT_COLS = ["split", "set", "subset", "partition", "fold", "particion", "partición"]
+
+
+def _key(s):
+    return s.strip().replace("\\", "/").lstrip("./").lower()
+
+
+def load_labels(csv_path):
+    """Read a labels CSV -> (by_relpath, by_name, by_stem, n_rows). Columns are guessed."""
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        sample = f.read(4096)
+        f.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;	|")
+        except csv.Error:
+            dialect = csv.excel
+        rows = list(csv.reader(f, dialect))
+    if not rows:
+        sys.exit(f"Empty labels file: {csv_path}")
+    head = [h.strip().lower() for h in rows[0]]
+
+    def pick(cands, default):
+        for c in cands:
+            if c in head:
+                return head.index(c)
+        return default
+    fi, li = pick(FILE_COLS, 0), pick(LABEL_COLS, 1 if len(head) > 1 else 0)
+    si = pick(SPLIT_COLS, None)
+    by_rel, by_name, by_stem = {}, {}, {}
+    for row in rows[1:]:
+        if len(row) <= max(fi, li):
+            continue
+        f_ = _key(row[fi])
+        lab = row[li].strip()
+        sp = SPLIT_NAMES.get(norm(row[si])) if si is not None and si < len(row) else None
+        by_rel[f_] = (lab, sp)
+        by_name.setdefault(f_.split("/")[-1], (lab, sp))
+        by_stem.setdefault(os.path.splitext(f_.split("/")[-1])[0], (lab, sp))
+    return by_rel, by_name, by_stem, len(rows) - 1
+
+
 # ----------------------------------------------------------------- similarity
 class UF:
     def __init__(self, n):
@@ -236,8 +283,38 @@ def _ham(a, B):
     return POP[x.view(np.uint8).reshape(x.shape + (8,))].sum(-1, dtype=np.uint8)
 
 
-def near_pairs(base, variants, dh, thr, transforms=True):
-    """Pairs (i, j, dist) with i<j whose perceptual distance <= thr."""
+def _orientations(t):
+    """The 8 rotations/mirrors of a flattened 32x32 thumbnail."""
+    a = t.reshape(32, 32)
+    out = []
+    for k in range(4):
+        r = np.rot90(a, k)
+        out += [r.flatten(), np.fliplr(r).flatten()]
+    return out
+
+
+def _same_picture(ta, tb, transforms):
+    """Second, independent check: pixel correlation of 32x32 thumbnails in the best
+    orientation. Hash collisions between different images (common with plain
+    backgrounds: x-rays, products on white, leaves...) fail this test."""
+    cands = _orientations(tb) if transforms else [tb]
+    a = ta - ta.mean()
+    na = np.linalg.norm(a)
+    best = 0.0
+    for b in cands:
+        b = b - b.mean()
+        nb = np.linalg.norm(b)
+        if na < 1e-3 or nb < 1e-3:  # flat images: compare brightness instead
+            c = 1.0 if na < 1e-3 and nb < 1e-3 and abs(ta.mean() - tb.mean()) < 8 else 0.0
+        else:
+            c = float(a @ b / (na * nb))
+        best = max(best, c)
+    return best
+
+
+def near_pairs(base, variants, thumbs, thr, transforms=True, floor=0.85):
+    """Pairs (i, j, dist, corr) with i<j: perceptual-hash distance <= thr and thumbnail
+    correlation >= floor. The caller splits them into sure / possible by corr."""
     n = len(base)
     out = []
     step = max(1, 4_000_000 // max(n, 1))
@@ -249,24 +326,20 @@ def near_pairs(base, variants, dh, thr, transforms=True):
                 np.minimum(d, _ham(variants[idx, k], base), out=d)
         else:
             d = _ham(base[idx], base)
-        dd = _ham(dh[idx], dh)
-        ok = d <= thr
-        # Same-orientation matches must also agree on the gradient hash,
-        # which cuts false positives between unrelated, similar-looking leaves.
-        plain = _ham(base[idx], base)
-        ok &= (dd <= thr + 6) | (plain > thr)
-        ii, jj = np.nonzero(ok)
+        ii, jj = np.nonzero(d <= thr)
         for a, b in zip(ii, jj):
             i, j = int(idx[a]), int(b)
             if j > i:
-                out.append((i, j, int(d[a, b])))
+                c = _same_picture(thumbs[i], thumbs[j], transforms)
+                if c >= floor:
+                    out.append((i, j, int(d[a, b]), c))
     return out
 
 
 def similar_names(classes):
     def toks(c):
-        leaf = c.split("/")[-1]
-        t = [w for w in re.split(r"[\s_\-.]+", leaf.lower()) if w and w not in NOISE_TOKENS]
+        last = c.split("/")[-1]
+        t = [w for w in re.split(r"[\s_\-.]+", last.lower()) if w and w not in NOISE_TOKENS]
         return t
     out = []
     cl = sorted(classes)
@@ -342,6 +415,12 @@ def main():
     ap.add_argument("--min-class", type=int, default=50)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--max-gallery", type=int, default=30)
+    ap.add_argument("--min-corr", type=float, default=0.96,
+                    help="thumbnail correlation needed to count a near duplicate as sure; "
+                         "weaker matches (>= 0.85) are listed as 'possible' for review")
+    ap.add_argument("--labels", default=None,
+                    help="CSV with one row per image (file + label [+ split]) for datasets "
+                         "that are not organized in class folders")
     args = ap.parse_args()
 
     try:
@@ -377,6 +456,33 @@ def main():
         raw_labels.append(rest)
     for r, c in zip(recs, strip_common_prefix(raw_labels)):
         r["class"] = c
+    csv_info = None
+    if args.labels:
+        lp = args.labels if os.path.isfile(args.labels) else os.path.join(root, args.labels)
+        by_rel, by_name, by_stem, n_rows = load_labels(lp)
+        matched, unlabeled = set(), 0
+        for r in recs:
+            k = _key(r["rel"])
+            name = k.split("/")[-1]
+            hit = None
+            for cand in (k, "/".join(k.split("/")[1:])):
+                if cand in by_rel:
+                    hit, key = by_rel[cand], ("rel", cand)
+                    break
+            if hit is None and name in by_name:
+                hit, key = by_name[name], ("name", name)
+            if hit is None and os.path.splitext(name)[0] in by_stem:
+                hit, key = by_stem[os.path.splitext(name)[0]], ("stem", os.path.splitext(name)[0])
+            if hit is None:
+                r["class"] = "(unlabeled)"
+                unlabeled += 1
+            else:
+                r["class"] = hit[0] or "(empty label)"
+                r["split"] = hit[1] or r["split"]
+                matched.add(key)
+        csv_info = {"file": os.path.abspath(lp), "rows": n_rows,
+                    "images_without_label": unlabeled,
+                    "rows_without_image": max(0, n_rows - len(matched))}
 
     bad = [r for r in recs if r["error"]]
     good_idx = [i for i, r in enumerate(recs) if not r["error"]]
@@ -399,12 +505,16 @@ def main():
     print("[3/4] comparing images for near duplicates...", flush=True)
     base = np.array([r["phash"][0] for r in G], dtype=np.uint64)
     variants = np.array([r["phash"] for r in G], dtype=np.uint64)
-    dh = np.array([r["dhash"] for r in G], dtype=np.uint64)
+    thumbs = np.frombuffer(b"".join(r["thumb"] for r in G), dtype=np.uint8)         .reshape(len(G), 1024).astype(np.float32)
     transforms = not args.no_transforms and len(G) <= 40000
-    pairs = [p for p in near_pairs(base, variants, dh, args.threshold, transforms)
-             if G[p[0]]["sha256"] != G[p[1]]["sha256"]]
-    for i, j, _ in pairs:
-        uf.union(i, j)
+    allp = [p for p in near_pairs(base, variants, thumbs, args.threshold, transforms)
+            if G[p[0]]["sha256"] != G[p[1]]["sha256"]]
+    for i, j, _, c in allp:
+        if c >= args.min_corr:
+            uf.union(i, j)
+    # Weaker matches are not counted as duplicates: they go to a "check by eye" list.
+    possible = sorted([p for p in allp if p[3] < args.min_corr and uf.find(p[0]) != uf.find(p[1])],
+                      key=lambda p: -p[3])
     comp = defaultdict(list)
     for i in range(len(G)):
         comp[uf.find(i)].append(i)
@@ -499,7 +609,12 @@ def main():
     def sev(cond_crit, cond_warn):
         return L["sev_crit"] if cond_crit else (L["sev_warn"] if cond_warn else L["ok"])
 
-    summary = [
+    summary = []
+    if csv_info:
+        summary.append((L["csv"], L["csv_fmt"].format(**csv_info),
+                        sev(False, csv_info["images_without_label"] or
+                            csv_info["rows_without_image"])))
+    summary += [
         (L["corrupt"], len(bad), sev(False, bad)),
         (L["ext"], len(ext_bad), sev(False, ext_bad)),
         (L["exact"], pl(len(exact_groups), L["groups"]) + " / " +
@@ -507,6 +622,7 @@ def main():
          sev(False, exact_groups)),
         (L["near"], pl(len(near_only), L["groups"]) + " / " +
          pl(sum(len(g) for g in near_only), L["files"]), sev(False, near_only)),
+        (L["possible"], pl(len(possible), L["pairs"]), L["sev_info"] if possible else L["ok"]),
         (L["leak"], pl(len(leak), L["groups"]) if splits_present else L["none"],
          sev(leak, False) if splits_present else L["sev_info"]),
         (L["conflict"], pl(len(conflict), L["groups"]), sev(conflict, False)),
@@ -526,11 +642,14 @@ def main():
         "health_score": score, "seconds": round(time.time() - t0, 1),
         "classes": dict(cls_count.most_common()), "splits_present": splits_present,
         "per_split": {k: dict(v) for k, v in split_cls.items()},
-        "skipped_folders": skipped,
+        "skipped_folders": skipped, "labels_csv": csv_info,
         "corrupt": [{"file": r["rel"], "error": r["error"]} for r in bad],
         "extension_mismatch": [{"file": r["rel"], "format": r["format"]} for r in ext_bad],
         "exact_duplicate_groups": [gl(g) for g in exact_groups],
         "near_duplicate_groups": [gl(g) for g in near_only],
+        "possible_near_duplicate_pairs": [
+            {"a": gl([i])[0], "b": gl([j])[0], "similarity": round(c, 3)}
+            for i, j, _, c in possible[:500]],
         "leakage_groups": [dict(kind=x["kind"], files=gl(x["members"])) for x in leak],
         "label_conflict_groups": [dict(kind=x["kind"], files=gl(x["members"]))
                                   for x in conflict],
@@ -616,6 +735,11 @@ def main():
         md += ["", f'## {L["corrupt"]}', ""] + [f'- `{r["rel"]}`: {r["error"]}' for r in bad[:30]]
     if ext_bad:
         md += ["", f'## {L["ext"]}', ""] + [f'- `{r["rel"]}` → {r["format"]}' for r in ext_bad[:30]]
+    if possible:
+        md += ["", f'## {L["possible"]}', ""] + [
+            f'- `{G[i]["rel"]}` ↔ `{G[j]["rel"]}` ({c:.2f})' for i, j, _, c in possible[:20]]
+        if len(possible) > 20:
+            md.append(f"- … +{len(possible) - 20}")
     md += ["", f'## {L["quality"]}', "",
            f'- {L["small"]}: {len(small)}', f'- {L["blurry"]}: {len(blurry)}',
            f'- {L["dark"]}: {len(dark)}', f'- {L["bright"]}: {len(bright)}', "",
@@ -633,7 +757,8 @@ def main():
     prio = ([("leak", x["members"]) for x in leak] +
             [("conflict", x["members"]) for x in conflict if x not in leak] +
             [("near", g) for g in near_only if not any(g == x["members"] for x in leak + conflict)] +
-            [("exact", g) for g in exact_groups])
+            [("exact", g) for g in exact_groups] +
+            [("possible", [i, j]) for i, j, _, _ in possible[:10]])
     seen, gallery = set(), []
     for tag, g in prio:
         key = tuple(sorted(g))
@@ -683,7 +808,7 @@ table{{border-collapse:collapse;width:100%;margin:12px 0}} td,th{{border-bottom:
         h.append("</ul>")
     if gallery:
         names = {"leak": L["leak"], "conflict": L["conflict"], "near": L["near"],
-                 "exact": L["exact"]}
+                 "exact": L["exact"], "possible": L["possible"]}
         h.append(f'<h2>{esc(L["gallery"])}</h2>')
         for tag, g in gallery:
             h.append(f'<div class="grp"><b>{esc(names[tag])}</b><br>')
